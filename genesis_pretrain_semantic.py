@@ -105,7 +105,7 @@ def category_contrastive_loss(z, cat_labels, temperature=0.07):
 
 def pretrain_semantic(pretrain_epochs=800, latent_dim=32, lr=1e-3, seed=42,
                        contrastive_weight=0.5, pos_weight=0.0, temperature=0.07,
-                       use_sigreg=True, sigreg_weight=0.1):
+                       use_sigreg=True, sigreg_weight=0.5):
     """Pre-train VAE with category contrastive loss for semantic topology.
 
     Args:

@@ -227,15 +227,38 @@ class CausalPredictor(nn.Module):
 ACTION_NAMES = ['抓取', '倾倒', '切割', '滚动', '容纳', '敲击']
 ACTION_NAMES_EN = ['grasp', 'pour', 'cut', 'roll', 'contain', 'strike']
 
+_physics_backend = 'functional'  # 'functional' or 'mujoco'
+_mujoco_oracle = None
+
+
+def set_physics_backend(backend='mujoco'):
+    """Switch physics backend. 'mujoco' = real rigid-body, 'functional' = analytic.
+
+    Call once at startup before any oracle queries.
+    """
+    global _physics_backend
+    if backend not in ('mujoco', 'functional'):
+        raise ValueError(f"Unknown backend: {backend}")
+    _physics_backend = backend
+
 
 def run_physics_oracle(obj_id: int, action_idx: int) -> dict:
-    """Query the functional physics engine for ground-truth outcome.
+    """Query the physics engine for ground-truth action outcome.
 
-    Returns dict with success, force, stability, precision.
+    Uses MuJoCo real physics when backend='mujoco', otherwise falls back
+    to analytic functional_physics.
+
+    Returns dict with success, success_prob, force, stability, precision.
     """
+    global _mujoco_oracle
+    if _physics_backend == 'mujoco':
+        if _mujoco_oracle is None:
+            from genesis_physics import MuJoCoPhysicsOracle
+            _mujoco_oracle = MuJoCoPhysicsOracle()
+        return _mujoco_oracle.run_action(obj_id, action_idx)
+
     from functional_physics import compute_functional_fingerprint
-    fp = compute_functional_fingerprint(obj_id)  # 24-dim fingerprint
-    # Each action is 4 consecutive values in the fingerprint
+    fp = compute_functional_fingerprint(obj_id)
     base = action_idx * 4
     success = float(fp[base])
     force = float(fp[base + 1])

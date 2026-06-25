@@ -119,6 +119,42 @@ class GenesisWMLoader:
 
         return sym, mu.squeeze(0), confidence
 
+    def encode_sequence(self, frames):
+        """Encode a real frame sequence → symbol via multi-view averaging.
+
+        Encodes each frame individually (V-JEPA spatial path) and averages
+        the z-vectors for robustness. Uses majority vote for the symbol.
+        This replaces the single-frame-repeat-16x hack with real multi-view
+        input while preserving the stable downstream topology.
+
+        Args:
+            frames: list of (H, W, 3) uint8 numpy arrays (typically 4 frames)
+
+        Returns:
+            sym, z, confidence — same as encode_frame
+        """
+        from collections import Counter
+
+        z_vectors = []
+        symbols = []
+        confidences = []
+
+        for frame in frames:
+            sym, z, conf = self.encode_frame(frame)
+            symbols.append(sym)
+            z_vectors.append(z)
+            confidences.append(conf)
+
+        # Majority vote for symbol
+        sym = Counter(symbols).most_common(1)[0][0]
+        # Mean z for NeuralMemory anchoring (multi-view robustness)
+        z = torch.stack(z_vectors).mean(dim=0)
+        # Mean confidence of the winning symbol's frames
+        winning_confs = [c for s, c in zip(symbols, confidences) if s == sym]
+        confidence = sum(winning_confs) / len(winning_confs) if winning_confs else 0.0
+
+        return sym, z, confidence
+
     def encode_frames(self, frames):
         """Batch encode multiple frames → symbols.
 

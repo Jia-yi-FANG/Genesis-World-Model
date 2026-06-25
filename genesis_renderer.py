@@ -75,6 +75,25 @@ class GenesisRenderer:
             if name:
                 self._geom_name_to_id[name] = i
 
+        # Index actuators and equality constraints for physics control
+        self._actuator_ids = {}
+        for i in range(self.model.nu):
+            name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, i)
+            if name:
+                self._actuator_ids[name] = i
+        self._equality_ids = {}
+        for i in range(self.model.neq):
+            name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_EQUALITY, i)
+            if name:
+                self._equality_ids[name] = i
+
+        # Cache body IDs for fast object lookup
+        self._obj_body_ids = {}
+        for obj_id in range(N_OBJECTS):
+            body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY,
+                                        f'obj_{obj_id}')
+            self._obj_body_ids[obj_id] = body_id
+
     def _make_xml(self):
         return f'''
 <mujoco>
@@ -101,9 +120,12 @@ class GenesisRenderer:
     {self._dining_table_xml()}
     {self._shelf_xml()}
     {self._objects_xml()}
+    {self._gripper_xml()}
     {self._cameras_xml()}
     {self._lighting_xml()}
   </worldbody>
+  {self._actuators_xml()}
+  {self._equality_xml()}
 </mujoco>'''
 
     def _room_xml(self):
@@ -210,7 +232,8 @@ class GenesisRenderer:
 
         return f'''    <!-- {info['name']} -->
     <body name="{name}" pos="{pos[0]:.3f} {pos[1]:.3f} {pos[2]:.3f}"{euler}>
-      <geom name="{name}_g" type="{geom_type}" size="{size_str}" rgba="{rgba}"/>
+      <freejoint name="{name}_fj"/>
+      <geom name="{name}_g" type="{geom_type}" size="{size_str}" rgba="{rgba}" density="10"/>
     </body>'''
 
     def _cameras_xml(self):
@@ -225,11 +248,94 @@ class GenesisRenderer:
         return f'''
     <light directional="true" pos="0 1.0 3.0" dir="0 -1.0 -3.0"/>'''
 
-    def _compute_placements(self):
-        """Distribute 36 objects across 3 surfaces by category."""
-        placements = {}
+    def _gripper_xml(self):
+        """Two-finger gripper: 60mm fingers, ±80mm base, compressive grip.
 
-        # Surface definitions: (center_x, center_y, z_height, spacing_x, spacing_y, cols)
+        Base offset ±80mm: qpos=0 puts fingers at ±80mm (outside objects).
+        Fingers close INWARD for grip (negative qpos):
+          - qpos=+0.08: max open, fingers at ±88mm, gap 164mm
+          - qpos=0: neutral, fingers at ±80mm (wider than any object)
+          - qpos=-0.04: grip, fingers at ±40mm, holds 50mm sphere
+          - qpos=-0.08: tight, fingers meet at center
+        """
+        return '''
+    <!-- Gripper (initially parked above scene center) -->
+    <body name="gripper_base" pos="0 0 1.5">
+      <joint name="grip_x" type="slide" axis="1 0 0" range="-1.5 1.5" damping="3.0"/>
+      <joint name="grip_y" type="slide" axis="0 1 0" range="-1.5 1.5" damping="3.0"/>
+      <joint name="grip_z" type="slide" axis="0 0 1" range="-1.48 0.0" damping="3.0"/>
+      <joint name="grip_ball" type="ball" damping="5.0"/>
+      <geom name="gripper_hub" type="box" size="0.012 0.012 0.012" rgba="0.3 0.3 0.3 1" contype="0" conaffinity="0"/>
+      <!-- Left finger: base at y=-80mm, 60mm long -->
+      <body name="finger_left" pos="0 -0.08 0">
+        <joint name="finger_left_j" type="slide" axis="0 -1 0" range="-0.12 0.08" damping="5.0"/>
+        <geom name="finger_left_g" type="box" size="0.004 0.006 0.06" rgba="0.55 0.55 0.55 1" friction="3.0 0.8 0.8"/>
+      </body>
+      <!-- Right finger: base at y=+80mm -->
+      <body name="finger_right" pos="0 0.08 0">
+        <joint name="finger_right_j" type="slide" axis="0 1 0" range="-0.12 0.08" damping="5.0"/>
+        <geom name="finger_right_g" type="box" size="0.004 0.006 0.06" rgba="0.55 0.55 0.55 1" friction="3.0 0.8 0.8"/>
+      </body>
+    </body>'''
+
+    def _actuators_xml(self):
+        """Position actuators for gripper control (x/y/z slide joints + 2 fingers)."""
+        return '''
+    <actuator>
+      <position name="grip_x" joint="grip_x" kp="200"/>
+      <position name="grip_y" joint="grip_y" kp="200"/>
+      <position name="grip_z" joint="grip_z" kp="200"/>
+      <position name="finger_l" joint="finger_left_j" kp="500" ctrlrange="-0.12 0.08"/>
+      <position name="finger_r" joint="finger_right_j" kp="500" ctrlrange="-0.12 0.08"/>
+    </actuator>'''
+
+    def _equality_xml(self):
+        """Weld all 36 objects to world (toggled per-object during physics actions)."""
+        lines = ['    <equality>']
+        for obj_id in range(N_OBJECTS):
+            lines.append(
+                f'      <weld name="weld_{obj_id}" body1="world" body2="obj_{obj_id}" '
+                f'active="true"/>')
+        lines.append('    </equality>')
+        return '\n'.join(lines)
+
+    def _bottom_offset(self, info):
+        """World-z distance from object center to its lowest point.
+
+        Accounts for euler rotation (knife/spoon/fork/stick lay flat).
+        """
+        shape = info['shape']
+        geom_type = SHAPE_TO_GEOM.get(shape, 'box')
+        sizes = info['size']
+        laid_flat = shape in ('knife', 'spoon', 'fork', 'stick')
+
+        if geom_type == 'sphere':
+            return sizes[0]
+        elif geom_type == 'capsule':
+            r = sizes[0]
+            h = sizes[1] / 2 if len(sizes) > 1 else sizes[0]
+            return r if laid_flat else h + r
+        elif geom_type == 'cylinder':
+            r = sizes[0]
+            h = sizes[1] / 2 if len(sizes) > 1 else sizes[0]
+            return r if laid_flat else h
+        elif geom_type == 'box':
+            if laid_flat:
+                return sizes[1] / 2 if len(sizes) > 1 else sizes[0] / 2
+            else:
+                return sizes[2] / 2 if len(sizes) > 2 else sizes[0] / 2
+        return 0.05
+
+    def _compute_placements(self):
+        """Distribute 36 objects across 3 surfaces by category.
+
+        Objects are placed with their bottom on the surface + 0.5mm gap
+        to prevent initial penetration with the supporting geometry.
+        """
+        placements = {}
+        _GAP = 0.0005
+
+        # Surface definitions: (center_x, center_y, z_surface, spacing_x, spacing_y, cols)
         surfaces = {
             'fruit':     (-0.8, -0.15, 0.88, 0.10, 0.12, 3),   # counter left
             'container': (-0.8,  0.15, 0.88, 0.10, 0.12, 3),   # counter right
@@ -249,14 +355,93 @@ class GenesisRenderer:
             row = idx // s[5]
             x = s[0] + (col - (s[5] - 1) / 2) * s[3]
             y = s[1] + (row - 0.5) * s[4]
-            z = s[2]
-            # Add slight noise for natural look
+            z = s[2] + self._bottom_offset(info) + _GAP
             x += self.rng.uniform(-0.005, 0.005)
             y += self.rng.uniform(-0.005, 0.005)
             placements[obj_id] = (x, y, z)
             cat_counters[cat] += 1
 
         return placements
+
+    # ═══════════════════════════════════════════════════════════
+    # Physics control API (MuJoCo gripper + object manipulation)
+    # ═══════════════════════════════════════════════════════════
+
+    _GRIP_HOME = (0.0, 0.0, 1.5)  # world coords of home position
+    _GRIP_HOME_CTRL = [0.0, 0.0, 0.0, 0.0, 0.0]  # home: origin, fingers wide (qpos=0 = ±80mm)
+
+    def set_gripper_pose(self, x, y, z):
+        """Set target (x,y,z) in world coordinates for the gripper base.
+        Joint positions are relative to home (0,0,1.5)."""
+        self.data.ctrl[self._actuator_ids['grip_x']] = x - self._GRIP_HOME[0]
+        self.data.ctrl[self._actuator_ids['grip_y']] = y - self._GRIP_HOME[1]
+        self.data.ctrl[self._actuator_ids['grip_z']] = z - self._GRIP_HOME[2]
+
+    def set_fingers(self, amount):
+        """Set finger position. 0=wide (160mm gap), -0.04=grip (~80mm gap).
+        Negative values close fingers inward from ±80mm base offset."""
+        self.data.ctrl[self._actuator_ids['finger_l']] = amount
+        self.data.ctrl[self._actuator_ids['finger_r']] = amount
+
+    def get_gripper_position(self):
+        """Get current (x,y,z) of gripper hub."""
+        body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY,
+                                    'gripper_base')
+        return self.data.xpos[body_id].copy()
+
+    def unweld_object(self, obj_id):
+        """Release weld constraint — object falls / is free."""
+        self.data.eq_active[self._equality_ids[f'weld_{obj_id}']] = 0
+
+    def reweld_object(self, obj_id):
+        """Re-lock object to world at its current position."""
+        self.data.eq_active[self._equality_ids[f'weld_{obj_id}']] = 1
+
+    def step_physics(self, n_steps=50):
+        """Advance simulation by n_steps (timestep=0.002s)."""
+        for _ in range(n_steps):
+            mujoco.mj_step(self.model, self.data)
+
+    def reset_gripper(self):
+        """Return gripper to home, fingers open, teleport qpos."""
+        for i, v in enumerate(self._GRIP_HOME_CTRL):
+            self.data.ctrl[i] = v
+        for jname, jval in [('grip_x', 0.0), ('grip_y', 0.0), ('grip_z', 0.0),
+                             ('finger_left_j', 0.0), ('finger_right_j', 0.0)]:  # wide
+            jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+            self.data.qpos[self.model.jnt_qposadr[jid]] = jval
+        ball_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, 'grip_ball')
+        adr = self.model.jnt_qposadr[ball_id]
+        self.data.qpos[adr:adr+4] = [1.0, 0.0, 0.0, 0.0]
+        mujoco.mj_forward(self.model, self.data)
+
+    def get_object_position(self, obj_id):
+        """Get current (x,y,z) of an object body."""
+        body_id = self._obj_body_ids.get(obj_id)
+        if body_id is None:
+            return np.zeros(3)
+        mujoco.mj_forward(self.model, self.data)
+        return self.data.xpos[body_id].copy()
+
+    def get_contact_force(self, obj_id):
+        """Total contact force between object and gripper fingers."""
+        obj_geom_name = f'obj_{obj_id}_g'
+        total = 0.0
+        for i in range(self.data.ncon):
+            c = self.data.contact[i]
+            g1 = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, c.geom1)
+            g2 = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, c.geom2)
+            if obj_geom_name in (g1, g2) and \
+               ('finger' in (g1 or '') or 'finger' in (g2 or '')):
+                total += sum(abs(c.frame[cidx]) for cidx in range(3))
+        return total
+
+    @staticmethod
+    def _normalize_brightness(pixels):
+        """Gamma-correct MuJoCo [0,255] to match Genesis rasterizer [0,90] style."""
+        gamma = 0.45
+        normalized = np.power(pixels.astype(np.float32) / 255.0, 1.0 / gamma) * 90.0
+        return np.clip(normalized, 0, 255).astype(np.uint8)
 
     # ═══════════════════════════════════════════════════════════
     # Render API (compatible with existing PNG-based pipeline)
@@ -289,8 +474,15 @@ class GenesisRenderer:
         renderer.update_scene(self.data, camera=cam)
         return renderer.render()
 
-    def render_closeup(self, obj_id, cam_idx=0, size=256):
-        """Render with camera centered on a specific object."""
+    def render_closeup(self, obj_id, cam_idx=0, size=256, normalize_for_wm=False):
+        """Render with camera centered on a specific object.
+
+        Args:
+            obj_id: 0-35 object index
+            cam_idx: camera view index (0-3)
+            size: render resolution
+            normalize_for_wm: apply gamma correction to match training PNG distribution
+        """
         body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, f'obj_{obj_id}')
         if body_id < 0:
             return self.render_view(obj_id, cam_idx, size)
@@ -308,7 +500,10 @@ class GenesisRenderer:
 
         renderer = self.encode_renderer if size <= 256 else self.display_renderer
         renderer.update_scene(self.data, camera=cam)
-        return renderer.render()
+        pixels = renderer.render()
+        if normalize_for_wm:
+            pixels = self._normalize_brightness(pixels)
+        return pixels
 
     def render_free_cam(self, azimuth=0.0, elevation=-20.0, distance=1.8, size=512):
         """Render from an arbitrary camera angle."""
@@ -322,6 +517,41 @@ class GenesisRenderer:
         renderer = self.display_renderer if size > 256 else self.encode_renderer
         renderer.update_scene(self.data, camera=cam)
         return renderer.render()
+
+    def render_sequence(self, obj_id, n_frames=4, size=256):
+        """Render a short frame sequence with viewpoint variation.
+
+        Uses small azimuth offsets to create real frame-to-frame variation
+        that activates V-JEPA's temporal branch, replacing the single-frame
+        repetition hack with genuine multi-view sequences.
+
+        Returns:
+            list of n_frames RGB numpy arrays: [(H,W,3), ...]
+        """
+        frames = []
+        body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY,
+                                     f'obj_{obj_id}')
+        base_az = 0.0
+        for i in range(n_frames):
+            # Small azimuth sweep: -15°, -5°, +5°, +15°
+            offset = (i - (n_frames - 1) / 2) * 10.0
+            az = base_az + offset
+
+            mujoco.mj_forward(self.model, self.data)
+            cam = mujoco.MjvCamera()
+            cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+            if body_id >= 0:
+                cam.lookat = self.data.xpos[body_id].copy()
+            else:
+                cam.lookat = np.array([0.0, 0.0, 0.8])
+            cam.distance = 0.35
+            cam.azimuth = az
+            cam.elevation = -15.0
+
+            renderer = self.encode_renderer if size <= 256 else self.display_renderer
+            renderer.update_scene(self.data, camera=cam)
+            frames.append(renderer.render())
+        return frames
 
     def render_all_views(self, n_objects=N_OBJECTS, n_angles=4):
         """Pre-render all object views (replaces PNG loading).

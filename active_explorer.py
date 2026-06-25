@@ -214,6 +214,47 @@ class CuriosityExplorer:
         }
         return results
 
+    def step(self, obj_z: Dict[int, np.ndarray],
+             obj_ids: List[int]) -> dict:
+        """Single curiosity-driven step: select → execute → record → learn.
+
+        Returns dict with step result for UI display.
+        """
+        from causal_predictor import run_physics_oracle
+        from genesis_objects import GENESIS_OBJECTS
+
+        oid, act, u_before = self.select_action(obj_z, obj_ids)
+        outcome = run_physics_oracle(oid, act)
+
+        z_obj = obj_z.get(oid)
+        if z_obj is None:
+            return {'error': f'no z for obj {oid}'}
+        self.record_experience(oid, act, outcome, z_obj, u_before)
+
+        # Online SGD step
+        import torch
+        z_t = torch.tensor(z_obj, dtype=torch.float32, device=self.device).unsqueeze(0)
+        act_t = torch.tensor([act], dtype=torch.long, device=self.device)
+        out_t = torch.tensor([outcome['success']], dtype=torch.float32, device=self.device)
+        opt = torch.optim.Adam(self.predictor.parameters(), lr=0.001)
+        self.predictor.train_step(z_t, act_t, out_t, opt, lambda_contrast=0.0)
+        self.predictor.eval()
+
+        pred_p = self.predictor.forward(z_t, act_t).item()
+        obj_name = GENESIS_OBJECTS[oid]['name']
+        action_name = ACTION_NAMES[act]
+
+        return {
+            'obj_id': oid, 'action': act,
+            'obj_name': obj_name, 'action_name': action_name,
+            'prediction': pred_p, 'pred_success': int(pred_p > 0.5),
+            'actual_success': outcome['success'],
+            'outcome': outcome,
+            'surprised': (int(pred_p > 0.5) != outcome['success']),
+            'uncertainty_before': u_before,
+            'n_experiences': len(self.experiences),
+        }
+
     def get_exploration_stats(self) -> dict:
         """Return exploration progress statistics."""
         n_experiences = len(self.experiences)

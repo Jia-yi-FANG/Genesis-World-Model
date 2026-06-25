@@ -39,7 +39,10 @@ from command_parser import CommandParser, ResponseGenerator, Command, Response
 from narrative_memory import NarrativeMemory, extract_slots
 from latent_knowledge import LatentKnowledgeBase
 from genesis_renderer import GenesisRenderer
-from causal_predictor import CausalPredictor, run_physics_oracle, ACTION_NAMES
+from causal_predictor import (CausalPredictor, run_physics_oracle,
+                              ACTION_NAMES, set_physics_backend)
+from active_explorer import CuriosityExplorer
+from causal_chain import CausalChain
 
 # ═══════════════════════════════════════════════════════════
 # Theme
@@ -101,7 +104,8 @@ class GenesisDemoEngine:
         if use_realtime_3d:
             try:
                 self.renderer = GenesisRenderer(seed=42)
-                print('  Real-time 3D renderer initialized.', flush=True)
+                set_physics_backend('mujoco')
+                print('  Real-time 3D renderer + MuJoCo physics initialized.', flush=True)
             except Exception as e:
                 print(f'  Renderer init failed ({e}), falling back to PNGs.', flush=True)
                 self._use_realtime_3d = False
@@ -161,6 +165,7 @@ class GenesisDemoEngine:
         self.causal = CausalPredictor(z_dim=32, n_actions=6, hidden_dim=64).to(device)
         self._causal_trained = False  # becomes True after first batch train
         self._causal_history = []     # list of {obj_id, action, outcome, z_obj}
+        self.chain = CausalChain()    # multi-step causal sequence
 
         # Pre-load object names only for supervised pos_head mode.
         # In DP-Means/semantic mode, memory starts empty — labels come from teach().
@@ -316,6 +321,19 @@ class GenesisDemoEngine:
         elif confidence < 0.5:
             self.character_mind.stimulate('confused', 0.5)
 
+        # ── Metacognition: proactive help request ──
+        should_ask_for_help = False
+        ask_text = ''
+        if not best_label or confidence < 0.5:
+            if self.character_mind.needs_help:
+                should_ask_for_help = True
+                cat_cn = CAT_NAMES_CN.get(obj_info.get('category', ''), '')
+                ask_text = f'「{obj_name}」是什么？我好像没见过这个{cat_cn}...请教我'
+        elif confidence < 0.7:
+            if self.character_mind.needs_help:
+                should_ask_for_help = True
+                ask_text = f'这是「{best_label}」吗？我不太确定...'
+
         # ── Personal memory recall ──
         personal_memory = self.narrative.recall_summary(sym)
         personal_story = self.narrative.recall_story(sym)
@@ -333,6 +351,8 @@ class GenesisDemoEngine:
             'confidence': confidence, 'all_labels': all_labels,
             'active_triggers': triggers,
             'personal_memory': personal_memory,
+            'should_ask_for_help': should_ask_for_help,
+            'ask_text': ask_text,
         }
         self.history.append(record)
         return record
@@ -352,11 +372,13 @@ class GenesisDemoEngine:
             return None
 
         # ── Conflict detection ──
-        existing = self.memory.query_all(base_sym)
+        # Use actual counts (not query_all softmax probabilities) to detect
+        # when two different objects in the same DP-Means cluster get taught
+        # different labels. Threshold: any label with ≥1 count is a conflict.
         conflict_label = None
         _cat_labels = set(CAT_NAMES_CN.values())  # category names are not conflicts
-        for existing_label, count in existing.items():
-            if (existing_label != label and count >= 1
+        for existing_label, cnt in self.memory.counts.get(base_sym, {}).items():
+            if (existing_label != label and cnt >= 1
                     and existing_label not in _cat_labels):
                 conflict_label = existing_label
                 break
@@ -475,6 +497,11 @@ class GenesisDemoEngine:
 
         obj_name = GENESIS_OBJECTS[obj_id]['name']
         action_name = ACTION_NAMES[action_idx]
+
+        # ── Append to causal chain ──
+        self.chain.add(obj_id, obj_name, action_idx, action_name,
+                       outcome, pred_p, z.copy(), z.copy(), surprised)
+
         return {
             'obj_id': obj_id, 'action': action_idx,
             'obj_name': obj_name, 'action_name': action_name,
@@ -515,7 +542,7 @@ class GenesisDemoEngine:
         """Create a sub-cluster within a parent symbol. Returns sub_sym."""
         if parent_sym not in self._sub_clusters:
             self._sub_clusters[parent_sym] = []
-            self._next_sub_idx[parent_sym] = 0
+            self._next_sub_idx[parent_sym] = 1  # start at 1 to avoid parent collision (parent*1000+0 == parent)
 
         # If z is close to an existing sub with same label, reuse it
         existing = self._find_nearest_sub(parent_sym, z)
@@ -765,16 +792,20 @@ class GenesisDemoEngine:
         with open(doc_path, 'r') as f:
             self._knowledge = json.load(f)
 
-        # Phase 1: Reinforce names (strong teach)
+        # Phase 1: Reinforce names via engine.teach() for conflict detection.
+        # Uses the active symbol system (pos_head or DP-Means), detects when
+        # multiple objects in the same cluster get different labels, and
+        # creates sub-clusters so each object resolves to its correct name.
         for oid_str, obj_data in self._knowledge['objects'].items():
             oid = int(oid_str)
-            sym = self._obj_to_sym.get(oid, oid)
             name = obj_data['name']
-            z = self._z_cache.get((oid, 0))
-            if z is not None:
-                z = z.to(self.device)
-            for _ in range(5):
-                self.memory.teach(sym, name, z)
+            # Set current_obj_id so teach() routes to the right object
+            self.current_obj_id = oid
+            self.current_view = 0
+            # Route through engine.teach() — triggers conflict detection
+            # and sub-cluster splitting when DP-Means clusters collide
+            for _ in range(3):
+                self.teach(name)
             self._knowledge_stats['names'] += 1
 
         # Phase 2: Ground all knowledge in latent space (REAL grounding)
@@ -1770,6 +1801,31 @@ class GenesisDemoWindow(QMainWindow):
         self._causal_info.setWordWrap(True)
         al.addWidget(self._causal_info)
 
+        # Auto-explore row
+        aer = QHBoxLayout(); aer.setSpacing(6)
+        self._explore_btn = QPushButton('🔍 自动探索')
+        self._explore_btn.setFont(QFont('Helvetica Neue',9))
+        self._explore_btn.setStyleSheet(
+            f'background:{BG_ELEVATED};color:{ACCENT};border:1px solid {ACCENT};border-radius:4px;padding:4px 10px;')
+        self._explore_btn.clicked.connect(self._on_start_explore)
+        self._explore_btn.setToolTip('好奇心驱动自动探索: 优先选择最不确定的(物品,动作)组合')
+        aer.addWidget(self._explore_btn)
+        self._explore_steps = QLineEdit('20'); self._explore_steps.setFont(QFont('Helvetica Neue',9))
+        self._explore_steps.setFixedWidth(36)
+        self._explore_steps.setStyleSheet(f'background:{BG_ELEVATED};color:{TEXT_PRIMARY};border:1px solid {BORDER_SUBTLE};border-radius:4px;padding:3px 4px;')
+        aer.addWidget(self._explore_steps)
+        self._explore_stop = QPushButton('⏹'); self._explore_stop.setFont(QFont('Helvetica Neue',9))
+        self._explore_stop.setFixedWidth(28)
+        self._explore_stop.setStyleSheet(f'background:{BG_ELEVATED};color:{TEXT_DIM};border:1px solid {BORDER_SUBTLE};border-radius:4px;padding:3px 4px;')
+        self._explore_stop.clicked.connect(self._on_stop_explore)
+        self._explore_stop.setEnabled(False)
+        aer.addWidget(self._explore_stop)
+        self._explore_progress = QLabel(''); self._explore_progress.setFont(QFont('Helvetica Neue',8))
+        self._explore_progress.setStyleSheet(f'color:{TEXT_DIM};border:none;')
+        aer.addWidget(self._explore_progress)
+        aer.addStretch()
+        al.addLayout(aer)
+
         # Batch train button
         btr = QHBoxLayout(); btr.setSpacing(6)
         self._causal_train_btn = QPushButton('⚡ 批量训练因果模型')
@@ -1783,6 +1839,32 @@ class GenesisDemoWindow(QMainWindow):
         al.addLayout(btr)
 
         root.addWidget(af)
+
+        # ── Causal chain panel ──
+        cf2, cl2 = _panel('🔗 因果链 (多步序列)')
+        # Toolbar
+        ctr = QHBoxLayout(); ctr.setSpacing(6)
+        self._chain_undo = QPushButton('↩ 撤销'); self._chain_undo.setFont(QFont('Helvetica Neue',8))
+        self._chain_undo.setStyleSheet(f'background:{BG_ELEVATED};color:{TEXT_SECONDARY};border:1px solid {BORDER_SUBTLE};border-radius:4px;padding:3px 8px;')
+        self._chain_undo.clicked.connect(self._on_chain_undo)
+        ctr.addWidget(self._chain_undo)
+        self._chain_clear = QPushButton('✕ 清空'); self._chain_clear.setFont(QFont('Helvetica Neue',8))
+        self._chain_clear.setStyleSheet(f'background:{BG_ELEVATED};color:{TEXT_SECONDARY};border:1px solid {BORDER_SUBTLE};border-radius:4px;padding:3px 8px;')
+        self._chain_clear.clicked.connect(self._on_chain_clear)
+        ctr.addWidget(self._chain_clear)
+        ctr.addStretch()
+        self._chain_stats = QLabel(''); self._chain_stats.setFont(QFont('Helvetica Neue',8))
+        self._chain_stats.setStyleSheet(f'color:{TEXT_DIM};border:none;')
+        ctr.addWidget(self._chain_stats)
+        cl2.addLayout(ctr)
+        # Chain display
+        self._chain_view = QLabel('因果链为空 · 选物品后点击动作按钮开始构建')
+        self._chain_view.setFont(QFont('Helvetica Neue',8))
+        self._chain_view.setStyleSheet(f'color:{TEXT_DIM};border:none;background:{BG_ELEVATED};border-radius:4px;padding:6px;')
+        self._chain_view.setWordWrap(True)
+        self._chain_view.setMaximumHeight(140)
+        cl2.addWidget(self._chain_view)
+        root.addWidget(cf2)
 
     def _title_bar(self):
         row = QHBoxLayout()
@@ -1880,6 +1962,14 @@ class GenesisDemoWindow(QMainWindow):
         else:
             expr, txt = 'neutral', f'好像是「{best_label}」'
 
+        # ── Metacognition: proactive help request ──
+        if result.get('should_ask_for_help') and result.get('ask_text'):
+            txt = result['ask_text']
+            self._teach_input.setPlaceholderText(result['ask_text'])
+            self._teach_input.setFocus()
+        else:
+            self._teach_input.setPlaceholderText('输入标签...')
+
         self._expr_overlay.show_expr(expr, txt)
         self._char_emoji.setText(EXPRESSIONS[expr][0])
 
@@ -1942,8 +2032,9 @@ class GenesisDemoWindow(QMainWindow):
                 f'{result["action_name"]}{result["obj_name"]}失败')
             self._char_emoji.setText('😐')
 
-        # Refresh causal predictions display
+        # Refresh causal predictions display + chain
         self._refresh_causal_predictions(obj_id)
+        self._refresh_chain_view()
 
     def _refresh_causal_predictions(self, obj_id: int):
         """Update action button labels to show prediction probabilities."""
@@ -1993,6 +2084,157 @@ class GenesisDemoWindow(QMainWindow):
         # Refresh predictions for current object
         self._refresh_causal_predictions(self._engine.current_obj_id)
 
+    # ═══════════════════════════════════════════════════════
+    # Auto-exploration (curiosity-driven, QTimer-stepped)
+    # ═══════════════════════════════════════════════════════
+
+    def _on_start_explore(self):
+        if self._engine is None: return
+        try:
+            n_steps = int(self._explore_steps.text() or '20')
+        except ValueError:
+            n_steps = 20
+
+        # Get object z-vectors and train IDs from engine
+        obj_z = {}
+        obj_ids = list(range(N_OBJECTS))
+        for oid in obj_ids:
+            z = self._engine._get_obj_z(oid)
+            if z is not None:
+                obj_z[oid] = z
+
+        if not obj_z:
+            self._causal_info.setText('⚠ 没有可用的对象 z 向量')
+            return
+
+        # Share engine's causal predictor with the explorer
+        self._engine._causal_trained = True  # mark as trained for predictions
+        explorer = CuriosityExplorer(self._engine.causal, device=self._engine.device)
+
+        # Copy existing experiences into explorer
+        for exp in self._engine._causal_history:
+            explorer.experiences.append(exp)
+            explorer.action_counts[exp['obj_id']] += 1
+            explorer.known_outcomes[(exp['obj_id'], exp['action'])] = (
+                exp['outcome'], exp.get('uncertainty_before', 0.5))
+
+        self._explore_state = {
+            'explorer': explorer, 'obj_z': obj_z, 'obj_ids': obj_ids,
+            'total': n_steps, 'step': 0, 'discoveries': 0,
+        }
+        self._explore_timer = QTimer(self)
+        self._explore_timer.timeout.connect(self._on_explore_tick)
+        self._explore_btn.setEnabled(False)
+        self._explore_stop.setEnabled(True)
+        self._explore_progress.setText(f'0/{n_steps}')
+        self._explore_timer.start(5)  # 5ms between steps = fast but UI-responsive
+
+    def _on_explore_tick(self):
+        state = self._explore_state
+        if state is None or state['step'] >= state['total']:
+            self._on_stop_explore()
+            return
+
+        explorer = state['explorer']
+        obj_z = state['obj_z']
+        obj_ids = state['obj_ids']
+
+        result = explorer.step(obj_z, obj_ids)
+        if 'error' in result:
+            self._causal_info.setText(f'⚠ {result["error"]}')
+            self._on_stop_explore()
+            return
+
+        state['step'] += 1
+        if result.get('surprised'):
+            state['discoveries'] += 1
+
+        # Record in engine history too
+        self._engine._causal_history.append({
+            'obj_id': result['obj_id'], 'action': result['action'],
+            'outcome': result['actual_success'],
+            'z_obj': obj_z.get(result['obj_id']),
+            'uncertainty_before': result['uncertainty_before'],
+        })
+        self._engine._causal_trained = True
+
+        step = state['step']
+        total = state['total']
+        name = result['obj_name']
+        aname = result['action_name']
+        status = '✓' if result['actual_success'] else '✗'
+        surprise = '!' if result['surprised'] else ''
+
+        self._explore_progress.setText(f'{step}/{total}')
+        self._causal_info.setText(
+            f'探索 {step}/{total}: {aname}{name}→{status}{surprise} '
+            f'预测={result["prediction"]:.2f} U={result["uncertainty_before"]:.3f}')
+
+        # Auto-train every 5 steps
+        if step % 5 == 0:
+            self._engine.causal.batch_train(
+                self._engine._causal_history, epochs=5, lr=0.001,
+                lambda_contrast=0.1, batch_size=min(32, len(self._engine._causal_history)),
+                verbose=False)
+
+    def _on_stop_explore(self):
+        if hasattr(self, '_explore_timer') and self._explore_timer:
+            self._explore_timer.stop()
+        self._explore_btn.setEnabled(True)
+        self._explore_stop.setEnabled(False)
+
+        state = getattr(self, '_explore_state', None)
+        if state and state['step'] > 0:
+            # Final batch train
+            n_exp = len(self._engine._causal_history)
+            if n_exp >= 4:
+                batch_result = self._engine.train_causal_batch()
+                acc = batch_result.get('acc', 0)
+            else:
+                acc = 0
+            self._causal_info.setText(
+                f'探索完成: {state["step"]}步 · {state["discoveries"]}次意外发现 · '
+                f'{n_exp}组经验 · ACC={acc:.3f}')
+            self._explore_progress.setText(f'✓ {state["step"]}步 完成')
+            self._refresh_causal_predictions(self._engine.current_obj_id)
+            self._causal_train_btn.setText(f'⚡ 批量训练因果模型 ({n_exp}组)')
+            self._expr_overlay.show_expr('happy',
+                f'探索完成! {state["step"]}步交互\n{state["discoveries"]}次意外发现')
+            self._char_emoji.setText('😊')
+        self._explore_state = None
+
+    # ═══════════════════════════════════════════════════════
+    # Causal chain handlers
+    # ═══════════════════════════════════════════════════════
+
+    def _refresh_chain_view(self):
+        if self._engine is None: return
+        chain = self._engine.chain
+        html = chain.to_html().replace('{ACCENT}', ACCENT)
+        self._chain_view.setText(html)
+        s = chain.summary()
+        self._chain_stats.setText(
+            f'{s["steps"]}步 · {s["success_rate"]:.0%}成功 · {s["surprise_rate"]:.0%}意外')
+        self._chain_undo.setEnabled(len(chain.steps) > 0)
+        self._chain_clear.setEnabled(len(chain.steps) > 0)
+
+    def _on_chain_undo(self):
+        if self._engine is None: return
+        removed = self._engine.chain.undo()
+        if removed:
+            self._causal_info.setText(
+                f'撤销: {removed["action_name"]}{removed["obj_name"]}')
+        self._refresh_chain_view()
+
+    def _on_chain_clear(self):
+        if self._engine is None: return
+        self._engine.chain.clear()
+        self._chain_view.setText('因果链为空 · 选物品后点击动作按钮开始构建')
+        self._chain_stats.setText('')
+        self._chain_undo.setEnabled(False)
+        self._chain_clear.setEnabled(False)
+        self._causal_info.setText('因果链已清空')
+
     def _cycle_view(self, direction):
         obj_id = self._engine.current_obj_id
         n = self._engine.n_views(obj_id)
@@ -2013,9 +2255,12 @@ class GenesisDemoWindow(QMainWindow):
         label = self._teach_input.text().strip()
         if not label or self._engine is None: return
         self._teach_input.clear()
+        self._teach_input.setPlaceholderText('输入标签...')
         # Pass full text for memory slot extraction (e.g. "奶奶留下的青花茶杯")
         mu = self._engine.teach(label, full_text=label)
         if mu:
+            # Acknowledge help received — reset metacognition confusion
+            self._engine.character_mind.acknowledge_help()
             mem = mu.get('memory')
             if mem and mem.slots:
                 slot_str = ' · '.join(f'{k}={v}' for k, v in mem.slots.items())
