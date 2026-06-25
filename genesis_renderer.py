@@ -1,0 +1,393 @@
+"""Genesis real-time 3D renderer — MuJoCo-based replacement for static PNGs.
+
+Renders 36 Genesis objects in a kitchen scene with 4 camera viewpoints.
+Replaces the pre-rendered PNG loading in genesis_demo_app.py with dynamic
+MuJoCo rendering, enabling real-time camera rotation, zoom, and interactive
+object viewing.
+
+API-compatible with the existing frame cache system:
+  renderer.render_view(obj_id, cam_idx) → (256, 256, 3) uint8 RGB
+  renderer.render_display(obj_id, cam_idx) → (512, 512, 3) uint8 RGB
+"""
+
+import mujoco
+import numpy as np
+import os, sys
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPT_DIR)
+from genesis_objects import GENESIS_OBJECTS, CATEGORIES, N_OBJECTS
+
+
+# Shape → MuJoCo geom type mapping
+SHAPE_TO_GEOM = {
+    'sphere':   'sphere',
+    'cylinder': 'cylinder',
+    'capsule':  'capsule',
+    'box':      'box',
+    'bowl':     'cylinder',  # short wide cylinder
+    'goblet':   'cylinder',  # approximated
+    'spoon':    'capsule',   # approximated
+    'fork':     'capsule',   # approximated
+    'knife':    'box',       # thin box
+    'stick':    'cylinder',  # thin cylinder
+    'lamp':     'cylinder',  # approximated
+    'scissors': 'box',       # approximated
+    'key':      'capsule',   # approximated
+    'hammer':   'cylinder',  # approximated
+}
+
+
+class GenesisRenderer:
+    """MuJoCo-based real-time renderer for the 36 Genesis objects.
+
+    Layout (kitchen/living room):
+      - 3.5×3.0m wood floor room with cream walls
+      - Kitchen counter (left):  fruits (0-5) + containers (6-11)
+      - Dining table (center):   utensils (12-17) + food items (18-23)
+      - Shelf unit (right):      decorations (24-29) + tools (30-35)
+      - 4 cameras for multi-angle data collection
+      - Ceiling light source
+    """
+
+    def __init__(self, seed=42):
+        self.rng = np.random.RandomState(seed)
+        self._obj_geom_map = {}     # obj_id → [geom_name, ...]
+        self._obj_body_map = {}     # obj_id → body_name
+        self._geom_name_to_id = {}  # geom_name → geom_id
+        self._build_scene()
+
+    # ═══════════════════════════════════════════════════════════
+    # Scene construction
+    # ═══════════════════════════════════════════════════════════
+
+    def _build_scene(self):
+        xml = self._make_xml()
+        self.model = mujoco.MjModel.from_xml_string(xml)
+        self.data = mujoco.MjData(self.model)
+
+        self.display_renderer = mujoco.Renderer(self.model, 512, 512)
+        self.encode_renderer = mujoco.Renderer(self.model, 256, 256)
+
+        # Index geoms for expression/movement control
+        for i in range(self.model.ngeom):
+            name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, i)
+            if name:
+                self._geom_name_to_id[name] = i
+
+    def _make_xml(self):
+        return f'''
+<mujoco>
+  <compiler angle="radian"/>
+  <option gravity="0 0 -9.81" timestep="0.002"/>
+  <visual>
+    <global offwidth="512" offheight="512"/>
+  </visual>
+
+  <asset>
+    <texture name="floor_tex" type="2d" builtin="gradient"
+             rgb1="0.35 0.20 0.10" rgb2="0.50 0.33 0.18" width="256" height="256"/>
+    <material name="floor_mat" texture="floor_tex"/>
+    <material name="wall_mat" rgba="0.92 0.89 0.82 1.0"/>
+    <material name="counter_mat" rgba="0.55 0.45 0.35 1.0"/>
+    <material name="table_mat" rgba="0.40 0.25 0.12 1.0"/>
+    <material name="shelf_mat" rgba="0.45 0.30 0.18 1.0"/>
+    <material name="leg_mat" rgba="0.30 0.20 0.10 1.0"/>
+  </asset>
+
+  <worldbody>
+    {self._room_xml()}
+    {self._counter_xml()}
+    {self._dining_table_xml()}
+    {self._shelf_xml()}
+    {self._objects_xml()}
+    {self._cameras_xml()}
+    {self._lighting_xml()}
+  </worldbody>
+</mujoco>'''
+
+    def _room_xml(self):
+        return f'''
+    <!-- Floor -->
+    <geom type="plane" size="2.0 2.0 0.01" material="floor_mat" pos="0 0 0"/>
+    <!-- Back wall -->
+    <geom type="box" size="2.0 0.02 1.5" material="wall_mat" pos="0 -1.5 1.2"/>
+    <!-- Left wall -->
+    <geom type="box" size="0.02 1.5 1.5" material="wall_mat" pos="-1.5 0 1.2"/>
+    <!-- Right wall -->
+    <geom type="box" size="0.02 1.5 1.5" material="wall_mat" pos="1.5 0 1.2"/>'''
+
+    def _counter_xml(self):
+        # Kitchen counter on the left side, for fruits + containers
+        return f'''
+    <!-- Kitchen counter (left) -->
+    <body name="counter" pos="-0.8 0.0 0">
+      <geom type="box" size="0.8 0.5 0.03" material="counter_mat" pos="0 0 0.85"/>
+      <!-- Legs -->
+      <geom type="cylinder" size="0.02 0.42" material="leg_mat" pos="-0.75 0.45 0.42"/>
+      <geom type="cylinder" size="0.02 0.42" material="leg_mat" pos="0.75 0.45 0.42"/>
+      <geom type="cylinder" size="0.02 0.42" material="leg_mat" pos="-0.75 -0.45 0.42"/>
+      <geom type="cylinder" size="0.02 0.42" material="leg_mat" pos="0.75 -0.45 0.42"/>
+    </body>'''
+
+    def _dining_table_xml(self):
+        # Dining table in the center, for utensils + food
+        return f'''
+    <!-- Dining table (center) -->
+    <body name="dining_table" pos="0.3 0.0 0">
+      <geom type="box" size="0.9 0.55 0.025" material="table_mat" pos="0 0 0.72"/>
+      <geom type="cylinder" size="0.025 0.36" material="leg_mat" pos="-0.85 0.50 0.36"/>
+      <geom type="cylinder" size="0.025 0.36" material="leg_mat" pos="0.85 0.50 0.36"/>
+      <geom type="cylinder" size="0.025 0.36" material="leg_mat" pos="-0.85 -0.50 0.36"/>
+      <geom type="cylinder" size="0.025 0.36" material="leg_mat" pos="0.85 -0.50 0.36"/>
+    </body>'''
+
+    def _shelf_xml(self):
+        # Shelf unit on the right, for decorations + tools
+        return f'''
+    <!-- Shelf unit (right) -->
+    <body name="shelf" pos="1.1 0.0 0">
+      <!-- Top shelf: decorations -->
+      <geom type="box" size="0.65 0.4 0.015" material="shelf_mat" pos="0 0 1.15"/>
+      <!-- Bottom shelf: tools -->
+      <geom type="box" size="0.65 0.4 0.015" material="shelf_mat" pos="0 0 0.75"/>
+      <!-- Side panels -->
+      <geom type="box" size="0.015 0.4 0.6" material="leg_mat" pos="-0.64 0 0.95"/>
+      <geom type="box" size="0.015 0.4 0.6" material="leg_mat" pos="0.64 0 0.95"/>
+    </body>'''
+
+    def _objects_xml(self):
+        """Place all 36 objects on their assigned surfaces."""
+        placements = self._compute_placements()
+        xml_parts = []
+        for obj_id in range(N_OBJECTS):
+            info = GENESIS_OBJECTS[obj_id]
+            pos = placements[obj_id]
+            xml_parts.append(self._object_geom(obj_id, info, pos))
+        return '\n'.join(xml_parts)
+
+    def _object_geom(self, obj_id, info, pos):
+        """Generate MuJoCo XML geom(s) for one object."""
+        shape = info['shape']
+        geom_type = SHAPE_TO_GEOM.get(shape, 'box')
+        color = info['color']
+        rgba = f'{color[0]:.3f} {color[1]:.3f} {color[2]:.3f} 1.0'
+        name = f'obj_{obj_id}'
+
+        # Size normalization to MuJoCo conventions
+        sizes = info['size']
+        if geom_type == 'sphere':
+            r = sizes[0]
+            size_str = f'{r:.4f}'
+        elif geom_type == 'capsule':
+            r = sizes[0]
+            h = sizes[1] / 2 if len(sizes) > 1 else sizes[0]
+            size_str = f'{r:.4f} {h:.4f}'
+        elif geom_type == 'cylinder':
+            r = sizes[0]
+            h = sizes[1] / 2 if len(sizes) > 1 else sizes[0]
+            size_str = f'{r:.4f} {h:.4f}'
+        elif geom_type == 'box':
+            sx = sizes[0] / 2
+            sy = sizes[1] / 2 if len(sizes) > 1 else sizes[0] / 2
+            sz = sizes[2] / 2 if len(sizes) > 2 else sizes[0] / 2
+            size_str = f'{sx:.4f} {sy:.4f} {sz:.4f}'
+        else:
+            size_str = f'{sizes[0]:.4f} {sizes[0]:.4f} {sizes[0]:.4f}'
+
+        # Some objects get special orientation
+        euler = ''
+        if shape in ('bowl',):
+            # Bowl: cylinder standing up
+            pass
+        elif shape in ('knife', 'spoon', 'fork', 'stick'):
+            # Lay flat on surface
+            euler = ' euler="1.57 0 0"'
+        elif shape == 'box' and len(sizes) > 2 and sizes[2] < sizes[0]:
+            # Thin box (like cutting board, book): lay flat
+            if sizes[2] < 0.02:
+                euler = ''
+
+        return f'''    <!-- {info['name']} -->
+    <body name="{name}" pos="{pos[0]:.3f} {pos[1]:.3f} {pos[2]:.3f}"{euler}>
+      <geom name="{name}_g" type="{geom_type}" size="{size_str}" rgba="{rgba}"/>
+    </body>'''
+
+    def _cameras_xml(self):
+        """4 fixed cameras for multi-angle views."""
+        return f'''
+    <camera name="cam_front" pos="0 1.5 1.0" xyaxes="1 0 0 0 0.3 1" fovy="50"/>
+    <camera name="cam_left" pos="-1.5 0 1.0" xyaxes="0 1 0 0.3 0 1" fovy="50"/>
+    <camera name="cam_top" pos="0 0 2.8" xyaxes="1 0 0 0 1 0" fovy="45"/>
+    <camera name="cam_angled" pos="0.3 1.2 1.8" xyaxes="0.97 0.24 0 -0.15 0.6 0.7" fovy="48"/>'''
+
+    def _lighting_xml(self):
+        return f'''
+    <light directional="true" pos="0 1.0 3.0" dir="0 -1.0 -3.0"/>'''
+
+    def _compute_placements(self):
+        """Distribute 36 objects across 3 surfaces by category."""
+        placements = {}
+
+        # Surface definitions: (center_x, center_y, z_height, spacing_x, spacing_y, cols)
+        surfaces = {
+            'fruit':     (-0.8, -0.15, 0.88, 0.10, 0.12, 3),   # counter left
+            'container': (-0.8,  0.15, 0.88, 0.10, 0.12, 3),   # counter right
+            'utensil':   ( 0.3, -0.15, 0.745, 0.10, 0.13, 3),  # table left
+            'food':      ( 0.3,  0.15, 0.745, 0.10, 0.13, 3),  # table right
+            'decor':     ( 1.1,  0.0,  1.165, 0.10, 0.0, 6),   # shelf top
+            'tool':      ( 1.1,  0.0,  0.765, 0.10, 0.0, 6),   # shelf bottom
+        }
+
+        cat_counters = {c: 0 for c in CATEGORIES}
+        for obj_id in range(N_OBJECTS):
+            info = GENESIS_OBJECTS[obj_id]
+            cat = info['category']
+            s = surfaces[cat]
+            idx = cat_counters[cat]
+            col = idx % s[5]
+            row = idx // s[5]
+            x = s[0] + (col - (s[5] - 1) / 2) * s[3]
+            y = s[1] + (row - 0.5) * s[4]
+            z = s[2]
+            # Add slight noise for natural look
+            x += self.rng.uniform(-0.005, 0.005)
+            y += self.rng.uniform(-0.005, 0.005)
+            placements[obj_id] = (x, y, z)
+            cat_counters[cat] += 1
+
+        return placements
+
+    # ═══════════════════════════════════════════════════════════
+    # Render API (compatible with existing PNG-based pipeline)
+    # ═══════════════════════════════════════════════════════════
+
+    # Pre-defined camera views: (azimuth, elevation, distance)
+    _VIEWS = [
+        (0,   -15, 1.8),   # front — outside room looking in (no wall)
+        (90,  -15, 1.2),   # side — inside room, looking across counters
+        (0,   -30, 1.2),   # elevated — above scene looking down
+        (35,  -20, 1.6),   # angled — diagonal overview
+    ]
+
+    def _make_free_cam(self, cam_idx=0):
+        """Create an MjvCamera free camera for the given view index."""
+        az, el, dist = self._VIEWS[cam_idx % len(self._VIEWS)]
+        cam = mujoco.MjvCamera()
+        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        cam.lookat = np.array([0.0, 0.0, 0.8])
+        cam.distance = dist
+        cam.azimuth = az
+        cam.elevation = el
+        return cam
+
+    def render_view(self, obj_id=0, cam_idx=0, size=256):
+        """Render one view of the scene as an RGB numpy array."""
+        mujoco.mj_forward(self.model, self.data)
+        cam = self._make_free_cam(cam_idx)
+        renderer = self.encode_renderer if size <= 256 else self.display_renderer
+        renderer.update_scene(self.data, camera=cam)
+        return renderer.render()
+
+    def render_closeup(self, obj_id, cam_idx=0, size=256):
+        """Render with camera centered on a specific object."""
+        body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, f'obj_{obj_id}')
+        if body_id < 0:
+            return self.render_view(obj_id, cam_idx, size)
+
+        mujoco.mj_forward(self.model, self.data)
+        obj_pos = self.data.xpos[body_id].copy()
+
+        az, el, _ = self._VIEWS[cam_idx % len(self._VIEWS)]
+        cam = mujoco.MjvCamera()
+        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        cam.lookat = obj_pos
+        cam.distance = 0.35
+        cam.azimuth = az
+        cam.elevation = el
+
+        renderer = self.encode_renderer if size <= 256 else self.display_renderer
+        renderer.update_scene(self.data, camera=cam)
+        return renderer.render()
+
+    def render_free_cam(self, azimuth=0.0, elevation=-20.0, distance=1.8, size=512):
+        """Render from an arbitrary camera angle."""
+        mujoco.mj_forward(self.model, self.data)
+        cam = mujoco.MjvCamera()
+        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        cam.lookat = np.array([0.0, 0.0, 0.8])
+        cam.distance = distance
+        cam.azimuth = azimuth
+        cam.elevation = elevation
+        renderer = self.display_renderer if size > 256 else self.encode_renderer
+        renderer.update_scene(self.data, camera=cam)
+        return renderer.render()
+
+    def render_all_views(self, n_objects=N_OBJECTS, n_angles=4):
+        """Pre-render all object views (replaces PNG loading).
+
+        Returns:
+            frames: {(obj_id, view): np.ndarray}
+        """
+        frames = {}
+        for obj_id in range(n_objects):
+            for view in range(n_angles):
+                frames[(obj_id, view)] = self.render_closeup(obj_id, view, size=256)
+        return frames
+
+    def render_display(self, obj_id=0, cam_idx=0):
+        """512×512 display-quality render for the UI."""
+        return self.render_closeup(obj_id, cam_idx, size=512)
+
+    # ═══════════════════════════════════════════════════════════
+    # Interactive camera
+    # ═══════════════════════════════════════════════════════════
+
+    def set_camera_orbit(self, cam_name='cam_front', azimuth=0.0, elevation=0.4, distance=1.5):
+        """Set camera in orbit around scene center."""
+        cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, cam_name)
+        if cam_id < 0:
+            return
+        x = distance * np.cos(elevation) * np.sin(azimuth)
+        y = distance * np.cos(elevation) * np.cos(azimuth)
+        z = distance * np.sin(elevation) + 0.8
+        self.model.cam_pos[cam_id] = np.array([x, y, z])
+
+    def render_free_cam(self, azimuth=0.0, elevation=0.4, distance=1.5, size=512):
+        """Render from an arbitrary camera angle."""
+        # Use cam_front and reposition it
+        cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, 'cam_front')
+        orig_pos = self.model.cam_pos[cam_id].copy()
+
+        self.set_camera_orbit('cam_front', azimuth, elevation, distance)
+
+        renderer = self.display_renderer if size > 256 else self.encode_renderer
+        renderer.update_scene(self.data, camera=cam_id)
+        pixels = renderer.render()
+
+        self.model.cam_pos[cam_id] = orig_pos
+        return pixels
+
+
+# ═══════════════════════════════════════════════════════════════
+# Quick test
+# ═══════════════════════════════════════════════════════════════
+
+if __name__ == '__main__':
+    print('Building Genesis MuJoCo scene...')
+    renderer = GenesisRenderer(seed=42)
+    print(f'  Geoms: {renderer.model.ngeom}, Bodies: {renderer.model.nbody}')
+
+    # Render test
+    import time
+    t0 = time.time()
+    frame = renderer.render_display(obj_id=0, cam_idx=0)
+    dt = time.time() - t0
+    print(f'  Render: {frame.shape}, {dt*1000:.0f}ms')
+
+    # Render all 148 views
+    t0 = time.time()
+    frames = renderer.render_all_views(36, 4)
+    dt = time.time() - t0
+    print(f'  All 144 views: {dt:.1f}s ({dt/144*1000:.0f}ms/view)')
+    print('OK')
