@@ -779,15 +779,22 @@ class GenesisDemoEngine:
             doc_path = os.path.join(SCRIPT_DIR, 'genesis_knowledge.json')
 
         # ── Build sym→z mapping for latent grounding ──
+        # Use active symbols (respects sub-clusters from Phase 1), not raw pos_head.
         sym_to_z = {}
         z_sum = defaultdict(lambda: torch.zeros(32, device=self.device))
         z_count = defaultdict(int)
-        for (obj_id, view), sym in self._sym_cache.items():
+        for (obj_id, view) in self._z_cache:
             z = self._z_cache[(obj_id, view)].to(self.device)
+            sym = self.get_active_symbol(obj_id, view)
             z_sum[sym] += z
             z_count[sym] += 1
         for s in z_sum:
             sym_to_z[s] = z_sum[s] / z_count[s]
+
+        # Build active obj→sym map (reflects sub-clusters from Phase 1)
+        active_obj_to_sym = {}
+        for obj_id in range(N_OBJECTS):
+            active_obj_to_sym[obj_id] = self.get_active_symbol(obj_id, 0)
 
         with open(doc_path, 'r') as f:
             self._knowledge = json.load(f)
@@ -804,12 +811,12 @@ class GenesisDemoEngine:
             self.current_view = 0
             # Route through engine.teach() — triggers conflict detection
             # and sub-cluster splitting when DP-Means clusters collide
-            for _ in range(3):
+            for _ in range(2):  # 2 teaches sufficient per teaching efficiency experiment
                 self.teach(name)
             self._knowledge_stats['names'] += 1
 
         # Phase 2: Ground all knowledge in latent space (REAL grounding)
-        stats = self.latent_kb.ingest_from_json(doc_path, self._obj_to_sym, sym_to_z)
+        stats = self.latent_kb.ingest_from_json(doc_path, active_obj_to_sym, sym_to_z)
         self._knowledge_stats['facts'] = stats['total_entries']
         self._knowledge_stats['props'] = 0  # included in total_entries
         self._knowledge_stats['relations'] = 0  # included in total_entries
@@ -817,7 +824,7 @@ class GenesisDemoEngine:
         # Phase 3: Teach inter-object relations for NeuralMemory recall
         for oid_str, obj_data in self._knowledge['objects'].items():
             oid = int(oid_str)
-            sym = self._obj_to_sym.get(oid, oid)
+            sym = self.get_active_symbol(oid, 0)
             for rel_oid_str, rel_desc in obj_data.get('relations', {}).items():
                 rel_name = self._knowledge['objects'][rel_oid_str]['name']
                 z = self._z_cache.get((oid, 0))

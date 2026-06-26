@@ -78,7 +78,7 @@ def load_ground_truth(knowledge_path):
 # ═══════════════════════════════════════════════════════════
 
 def build_sym_to_z(engine):
-    """Average z-vector per symbol from all 4 views."""
+    """Average z-vector per symbol from all 4 views (V-JEPA 32-dim)."""
     z_sum = defaultdict(lambda: np.zeros(32, dtype=np.float32))
     z_count = defaultdict(int)
     for (obj_id, view), z_tensor in engine._z_cache.items():
@@ -87,6 +87,40 @@ def build_sym_to_z(engine):
         z_sum[sym] += z
         z_count[sym] += 1
     return {s: z_sum[s] / z_count[s] for s in z_sum}
+
+
+def build_clip_sym_to_z(data_dir, device='cpu'):
+    """Average CLIP z-vector per object (obj_id) from all 4 views.
+
+    Uses frozen CLIP ViT-L/14 (768-dim semantic space) instead of V-JEPA.
+    Each obj_id maps 1:1 to a symbol (pos_head equivalence).
+    """
+    import os as _os
+    from PIL import Image as _Image
+    from clip_encoder import CLIPEncoder
+
+    encoder = CLIPEncoder(device=device)
+    print(f'  CLIP encoder: {encoder.dim}-dim, device={device}')
+
+    # Gather all PNGs grouped by obj_id
+    pngs = sorted([f for f in _os.listdir(data_dir) if f.endswith('.png')])
+    obj_z = defaultdict(list)
+
+    for png_name in pngs:
+        oid = int(png_name.split('_')[0])
+        img = _Image.open(_os.path.join(data_dir, png_name)).convert('RGB')
+        z = encoder.encode_image(img)  # 512-dim
+        obj_z[oid].append(z)
+
+    # Average across 4 views, store by obj_id (as symbol)
+    sym_to_z = {}
+    for oid, zs in obj_z.items():
+        avg = np.mean(zs, axis=0)
+        sym_to_z[oid] = avg / (np.linalg.norm(avg) + 1e-8)
+
+    print(f'  CLIP: {len(sym_to_z)} objects encoded, dim={list(sym_to_z.values())[0].shape[0]}')
+    del encoder  # free GPU memory
+    return sym_to_z
 
 
 def compute_z_similarity(z_a, z_b):
@@ -584,48 +618,144 @@ def main():
                        help='Skip visualization plots')
     parser.add_argument('--device', type=str, default=None,
                        help='Device override (cpu/cuda/mps)')
+    parser.add_argument('--encoder', type=str, default='vjepa',
+                       choices=['vjepa', 'clip'],
+                       help='Encoder for z-space: vjepa (32-dim) or clip (768-dim)')
     args = parser.parse_args()
 
     import torch
-    from genesis_wm_loader import GenesisWMLoader
     from genesis_objects import N_OBJECTS
 
     device = args.device or ('cuda' if torch.cuda.is_available()
                               else 'mps' if torch.backends.mps.is_available()
                               else 'cpu')
     print(f'Device: {device}')
-
-    # ── Load engine (needed for z-vectors) ──
-    print('Loading Genesis WM...')
-    loader = GenesisWMLoader(device=device)
-
-    # We need a minimal engine setup for z-cache
-    from genesis_demo_app import GenesisDemoEngine
-    engine = GenesisDemoEngine(loader, device=device, use_realtime_3d=False)
+    print(f'Encoder: {args.encoder.upper()}')
 
     knowledge_path = os.path.join(SCRIPT_DIR, 'genesis_knowledge.json')
+    ground_truth = load_ground_truth(knowledge_path)
+    data_dir = os.path.join(SCRIPT_DIR, 'data', 'genesis_frames')
 
-    # ── Run evaluation ──
-    n_folds = 36 if args.full else args.folds
-    summary, all_transfers = run_evaluation(
-        engine, knowledge_path, k=args.k, n_folds=n_folds, verbose=True)
+    if args.encoder == 'clip':
+        # ── CLIP semantic space (512-dim) ──
+        sym_to_z = build_clip_sym_to_z(data_dir, device=device)
 
-    # ── LaTeX output ──
-    if args.output:
-        to_latex(summary, args.output)
+        # Run evaluation directly without engine dependency
+        n_folds = 36 if args.full else args.folds
+        folds = leave_k_out_folds(ground_truth, k_per_category=1,
+                                  n_folds=n_folds, seed=42)
+
+        # V-JEPA results placeholder for comparison
+        vjepa_results = []
+        for fold_i, (train_syms, held_syms) in enumerate(folds):
+            result = compute_sgs(None, ground_truth, sym_to_z, held_syms, k=args.k)
+            vjepa_results.append(result)
+            print(f'  Fold {fold_i+1}/{n_folds}: {len(held_syms)} held out, '
+                  f'key={result["overall_key_accuracy"]:.3f}, '
+                  f'val={result["overall_accuracy"]:.3f} '
+                  f'({result["n_key_correct"]}k/{result["n_val_correct"]}v/{result["n_transfers"]}t)')
+
+        mean_acc = float(np.mean([r['mean_accuracy'] for r in vjepa_results]))
+        std_acc = float(np.std([r['mean_accuracy'] for r in vjepa_results]))
+        key_mean = float(np.mean([r['overall_key_accuracy'] for r in vjepa_results]))
+        key_std = float(np.std([r['overall_key_accuracy'] for r in vjepa_results]))
+
+        # Random baseline
+        print(f'\nRandom baseline ({10} shuffles × {n_folds} folds)...')
+        random_means = []
+        for fold_i, (train_syms, held_syms) in enumerate(folds):
+            r_mean, r_std = random_baseline(None, ground_truth, sym_to_z,
+                                            held_syms, k=args.k, n_shuffles=10)
+            random_means.append(r_mean)
+        random_mean = float(np.mean(random_means))
+        random_std = float(np.std(random_means))
+
+        # Stats
+        if HAS_STATS and len(vjepa_results) >= 2:
+            vjepa_accs = [r['mean_accuracy'] for r in vjepa_results]
+            random_accs = random_means
+            t_stat, p_value = ttest_rel(vjepa_accs, random_accs)
+            if t_stat > 0:
+                p_value /= 2
+        else:
+            t_stat, p_value = float('nan'), float('nan')
+
+        sil = compute_silhouette(sym_to_z, ground_truth)
+        purity = compute_symbol_purity(sym_to_z, ground_truth)
+        gap = mean_acc - random_mean
+
+        print(f'\n{"="*60}')
+        print(f'SEMANTIC GROUNDING SCORE (SGS) — CLIP 768-dim')
+        print(f'{"="*60}')
+        print(f'  CLIP KEY transfer:       {key_mean:.4f} ± {key_std:.4f}')
+        print(f'  CLIP VAL transfer:       {mean_acc:.4f} ± {std_acc:.4f}')
+        print(f'  Random VAL transfer:     {random_mean:.4f} ± {random_std:.4f}')
+        print(f'  Generalization gap (Δ):  {gap:.4f}')
+        print(f'  Silhouette score:        {sil:.4f}')
+        print(f'  Symbol purity:           {purity:.4f}')
+        p_str = f'{p_value:.6f}' if p_value > 0.0001 else '< 0.0001'
+        print(f'  t = {t_stat:.4f}, p = {p_str}')
+        print(f'  Significant (p<0.001):   {"YES" if p_value < 0.001 else "NO"}')
+        print(f'{"="*60}')
+
+        summary = {
+            'n_objects': len(ground_truth), 'n_symbols': len(sym_to_z),
+            'n_folds': n_folds, 'k_neighbors': args.k,
+            'vjepa_key_accuracy': key_mean, 'vjepa_key_std': key_std,
+            'vjepa_val_accuracy': mean_acc, 'vjepa_val_std': std_acc,
+            'vjepa_transfer_accuracy': mean_acc, 'vjepa_transfer_std': std_acc,
+            'random_transfer_accuracy': random_mean, 'random_transfer_std': random_std,
+            'generalization_gap': gap,
+            'silhouette_score': sil, 'symbol_purity': purity,
+            't_statistic': float(t_stat), 'p_value': float(p_value),
+            'significant_at_001': p_value < 0.001,
+            'elapsed_seconds': 0.0, 'n_total_transfers': 0,
+            'n_key_correct': 0, 'n_val_correct': 0,
+        }
+
+        # Plots
+        if not args.no_plot and not args.full:
+            plot_sgs_matrix(None, ground_truth, sym_to_z,
+                           os.path.join(SCRIPT_DIR, 'sgs_matrix_clip.png'))
+            plot_z_space(sym_to_z, ground_truth,
+                        os.path.join(SCRIPT_DIR, 'z_space_tsne_clip.png'))
+
+        # LaTeX
+        if args.output:
+            to_latex(summary, args.output)
+        else:
+            print('\n' + to_latex(summary))
+
+        return summary
+
     else:
-        print('\n' + to_latex(summary))
+        # ── V-JEPA affordance space (32-dim, original) ──
+        from genesis_wm_loader import GenesisWMLoader
 
-    # ── Plots ──
-    if not args.no_plot and not args.full:
-        sym_to_z = build_sym_to_z(engine)
-        ground_truth = load_ground_truth(knowledge_path)
-        plot_sgs_matrix(engine, ground_truth, sym_to_z,
-                       os.path.join(SCRIPT_DIR, 'sgs_matrix.png'))
-        plot_z_space(sym_to_z, ground_truth,
-                    os.path.join(SCRIPT_DIR, 'z_space_tsne.png'))
+        print('Loading Genesis WM...')
+        loader = GenesisWMLoader(device=device)
 
-    return summary
+        from genesis_demo_app import GenesisDemoEngine
+        engine = GenesisDemoEngine(loader, device=device, use_realtime_3d=False)
+
+        n_folds = 36 if args.full else args.folds
+        summary, all_transfers = run_evaluation(
+            engine, knowledge_path, k=args.k, n_folds=n_folds, verbose=True)
+
+        if args.output:
+            to_latex(summary, args.output)
+        else:
+            print('\n' + to_latex(summary))
+
+        if not args.no_plot and not args.full:
+            sym_to_z = build_sym_to_z(engine)
+            ground_truth = load_ground_truth(knowledge_path)
+            plot_sgs_matrix(engine, ground_truth, sym_to_z,
+                           os.path.join(SCRIPT_DIR, 'sgs_matrix.png'))
+            plot_z_space(sym_to_z, ground_truth,
+                        os.path.join(SCRIPT_DIR, 'z_space_tsne.png'))
+
+        return summary
 
 
 if __name__ == '__main__':

@@ -167,7 +167,6 @@ def pretrain_genesis(pretrain_epochs=800, latent_dim=32, lr=1e-3, seed=42):
                   f"loss={loss.item():.4f}")
 
     wm.eval()
-    del tmp_enc
 
     # ═══════════════════════════════════════════════════════════
     # 4. FrozenBottleneck — verify symbol diversity

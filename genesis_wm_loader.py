@@ -120,12 +120,11 @@ class GenesisWMLoader:
         return sym, mu.squeeze(0), confidence
 
     def encode_sequence(self, frames):
-        """Encode a real frame sequence → symbol via multi-view averaging.
+        """Encode a real frame sequence → symbol via per-frame averaging.
 
-        Encodes each frame individually (V-JEPA spatial path) and averages
-        the z-vectors for robustness. Uses majority vote for the symbol.
-        This replaces the single-frame-repeat-16x hack with real multi-view
-        input while preserving the stable downstream topology.
+        Encodes each frame individually (V-JEPA single-frame-repeat path) and
+        uses majority vote for symbols + mean z for anchoring. This matches the
+        WM's training distribution (single-frame V-JEPA patches).
 
         Args:
             frames: list of (H, W, 3) uint8 numpy arrays (typically 4 frames)

@@ -1,0 +1,28 @@
+{
+  "stats": {
+    "n_objects": 36,
+    "n_converged": 36,
+    "convergence_rate": 1.0,
+    "mean_ttc": 1.3611111111111112,
+    "median_ttc": 1.0,
+    "min_ttc": 1,
+    "max_ttc": 2,
+    "final_accuracy": 1.0,
+    "baseline_accuracy": 0.0,
+    "avg_confidence_curve": [
+      0.0,
+      0.9281358404292,
+      0.999869661198722,
+      0.9999998178746965,
+      0.9999999437067244
+    ],
+    "std_confidence_curve": [
+      0.0,
+      0.058213909027854574,
+      0.00010626468793184197,
+      1.7878327087154774e-07,
+      1.1749529175765096e-07
+    ],
+    "elapsed_seconds": 1.6384501457214355
+  }
+}
